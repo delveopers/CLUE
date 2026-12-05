@@ -1,4 +1,4 @@
-import json
+import json, logging
 import numpy as np
 from collections import OrderedDict
 from pathlib import Path
@@ -7,6 +7,8 @@ from engine.encoding.position_encoder import encode, NUM_PLANES
 from engine.encoding.move_encoder import move_to_index, ACTION_SPACE_SIZE
 
 MANIFEST = 'manifest.json'
+
+logger = logging.getLogger(__name__)
 
 class ShardWriter:
   def __init__(self, out_dir, shard_size=4096, shuffle_buffer=None, shuffle=True, seed=0):
@@ -47,6 +49,10 @@ class ShardWriter:
     (self.out_dir / MANIFEST).write_text(json.dumps(manifest, indent=2))
     return manifest
 
+def _add_game(writer, game):
+  for state, move in replay(game):
+    writer.add(encode(state).astype(np.uint8), move_to_index(move, state), game.result * state.side_to_move)
+
 def build_dataset(games, out_dir, shard_size=4096, shuffle_buffer=None, shuffle=True, seed=0, max_games=None):
   writer = ShardWriter(out_dir, shard_size, shuffle_buffer, shuffle, seed)
   games_used = games_skipped = 0
@@ -55,11 +61,47 @@ def build_dataset(games, out_dir, shard_size=4096, shuffle_buffer=None, shuffle=
     if game.result is None:
       games_skipped += 1
       continue
-
-    for state, move in replay(game):
-      writer.add(encode(state).astype(np.uint8), move_to_index(move, state), game.result * state.side_to_move)
+    _add_game(writer, game)
     games_used += 1
   return writer.close(games_used, games_skipped)
+
+def elo_of(game):
+  ratings = []
+  for key in ('WhiteElo', 'BlackElo'):
+    try: ratings.append(int(game.headers[key]))
+    except (KeyError, ValueError): return None
+  return min(ratings)
+
+def estimated_seconds(game):
+  base, _, increment = game.headers.get('TimeControl', '').partition('+')
+  try: return int(base) + 40 * int(increment or 0)
+  except ValueError: return None
+
+def filter_games(games, min_elo=None, min_seconds=None):
+  for game in games:
+    if min_elo is not None and (elo_of(game) or 0) < min_elo: continue
+    if min_seconds is not None and (estimated_seconds(game) or -1) < min_seconds: continue
+    yield game
+
+def build_split_dataset(games, out_dir, val_fraction=0.02, shard_size=4096, shuffle_buffer=None, seed=0, max_games=None, log_every=1000):
+  out_dir, period = Path(out_dir), max(2, round(1 / val_fraction))
+  writers = {name: ShardWriter(out_dir / name, shard_size, shuffle_buffer, True, seed) for name in ('train', 'val')}
+  counts, positions, skipped = {'train': 0, 'val': 0}, {'train': 0, 'val': 0}, 0
+
+  for game in games:
+    used = counts['train'] + counts['val']
+    if max_games is not None and used >= max_games: break
+    if game.result is None:
+      skipped += 1
+      continue
+    name = 'val' if used % period == period - 1 else 'train'
+    _add_game(writers[name], game)
+    counts[name] += 1
+    positions[name] += len(game.moves)
+    if (used + 1) % log_every == 0:
+      logger.info('%d games (%d train / %d val positions)', used + 1, positions['train'], positions['val'])
+
+  return {name: writers[name].close(counts[name], skipped if name == 'train' else 0) for name in writers}
 
 class ShardDataset:
   def __init__(self, directory, cache_size=2):

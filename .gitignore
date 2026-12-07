@@ -7,7 +7,6 @@ shards/
 shards_smoke/
 runs/
 
-data/
 *.pgn
 *.zst
 *.zip

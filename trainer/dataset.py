@@ -1,7 +1,10 @@
-import json, logging
+import json
+import logging
+import random
 import numpy as np
 from collections import OrderedDict
 from pathlib import Path
+from engine.chess import rules
 from engine.chess.pgn import replay
 from engine.encoding.position_encoder import encode, NUM_PLANES
 from engine.encoding.move_encoder import move_to_index, ACTION_SPACE_SIZE
@@ -65,22 +68,40 @@ def build_dataset(games, out_dir, shard_size=4096, shuffle_buffer=None, shuffle=
     games_used += 1
   return writer.close(games_used, games_skipped)
 
-def elo_of(game):
-  ratings = []
+def _headers(item):
+  return getattr(item, 'headers', item)
+
+def elo_of(item):
+  headers, ratings = _headers(item), []
   for key in ('WhiteElo', 'BlackElo'):
-    try: ratings.append(int(game.headers[key]))
+    try: ratings.append(int(headers[key]))
     except (KeyError, ValueError): return None
   return min(ratings)
 
-def estimated_seconds(game):
-  base, _, increment = game.headers.get('TimeControl', '').partition('+')
+def estimated_seconds(item):
+  base, _, increment = _headers(item).get('TimeControl', '').partition('+')
   try: return int(base) + 40 * int(increment or 0)
   except ValueError: return None
 
-def filter_games(games, min_elo=None, min_seconds=None):
+def make_header_filter(min_elo=None, min_seconds=None, sample_fraction=None, seed=0):
+  rng = random.Random(seed)
+  def accept(headers):
+    if min_elo is not None and (elo_of(headers) or 0) < min_elo: return False
+    if min_seconds is not None and (estimated_seconds(headers) or -1) < min_seconds: return False
+    return sample_fraction is None or rng.random() < sample_fraction
+  return accept
+
+def ends_in_checkmate(game):
+  state = None
+  for state, _ in replay(game): pass
+  return state is not None and rules.result(state) in (rules.WHITE_WIN, rules.BLACK_WIN)
+
+def filter_games(games, min_elo=None, min_seconds=None, only_checkmates=False, min_plies=None):
+  accept = make_header_filter(min_elo, min_seconds)
   for game in games:
-    if min_elo is not None and (elo_of(game) or 0) < min_elo: continue
-    if min_seconds is not None and (estimated_seconds(game) or -1) < min_seconds: continue
+    if not accept(game.headers): continue
+    if min_plies is not None and len(game.moves) < min_plies: continue
+    if only_checkmates and not ends_in_checkmate(game): continue
     yield game
 
 def build_split_dataset(games, out_dir, val_fraction=0.02, shard_size=4096, shuffle_buffer=None, seed=0, max_games=None, log_every=1000):

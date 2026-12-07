@@ -1,5 +1,7 @@
+import io
 import re
 import logging
+import zipfile
 from collections import namedtuple
 from .fen import parse_fen
 from .state import GameState
@@ -13,7 +15,7 @@ class PGNError(ValueError):
 
 ResolvedGame = namedtuple('ResolvedGame', ['headers', 'start_fen', 'moves', 'result'])
 
-HEADER_RE = re.compile(r'^\[(\`w+)\s+"(.*)"\]\s*$')
+HEADER_RE = re.compile(r'^\[(\w+)\s+"(.*)"\]\s*$')
 MOVE_NUMBER_RE = re.compile(r'^\d+\.+')
 SAN_RE = re.compile(r'^([NBRQK])?([a-h])?([1-8])?(x)?([a-h][1-8])(?:=?([NBRQ]))?$')
 PIECE_TYPES = {'N': 2, 'B': 3, 'R': 4, 'Q': 5, 'K': 6}
@@ -117,18 +119,38 @@ def _resolve(headers, movetext):
 
   return ResolvedGame(headers, start_fen, moves, RESULTS.get(result_token or headers.get('Result', '*')))
 
-def iter_games(source, skip_invalid=True):
+def iter_games(source, skip_invalid=True, header_filter=None):
   lines = source.splitlines() if isinstance(source, str) else source
   for headers, movetext in _split_games(lines):
+    if header_filter is not None and not header_filter(headers):
+      continue
     try:
       yield _resolve(headers, movetext)
     except PGNError as error:
       if not skip_invalid: raise
       logger.warning('skipping game %s: %s', headers.get('Event', '?'), error)
 
-def load_pgn_file(path, skip_invalid=True):
-  with open(path, encoding='utf-8', errors='replace') as handle:
-    yield from iter_games(handle, skip_invalid)
+def _open_lines(path):
+  name = str(path).lower()
+  if name.endswith('.zip'):
+    with zipfile.ZipFile(path) as archive:
+      for member in sorted(archive.namelist()):
+        if member.lower().endswith('.pgn'):
+          with archive.open(member) as raw:
+            yield from io.TextIOWrapper(raw, encoding='utf-8', errors='replace')
+  elif name.endswith('.zst'):
+    try:
+      import zstandard
+    except ImportError:
+      raise RuntimeError('reading .zst files needs the zstandard package: pip install zstandard') from None
+    with open(path, 'rb') as handle, zstandard.ZstdDecompressor().stream_reader(handle) as reader:
+      yield from io.TextIOWrapper(reader, encoding='utf-8', errors='replace')
+  else:
+    with open(path, encoding='utf-8', errors='replace') as handle:
+      yield from handle
+
+def load_pgn_file(path, skip_invalid=True, header_filter=None):
+  yield from iter_games(_open_lines(path), skip_invalid, header_filter)
 
 def replay(game):
   state = parse_fen(game.start_fen) if game.start_fen else GameState.initial()

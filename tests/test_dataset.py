@@ -5,7 +5,7 @@ from collections import Counter
 from engine.chess.pgn import iter_games, replay
 from engine.encoding.position_encoder import encode
 from engine.encoding.move_encoder import index_to_move
-from trainer.dataset import build_dataset, ShardDataset, iter_batches
+from trainer.dataset import build_dataset, build_split_dataset, filter_games, elo_of, estimated_seconds, ShardDataset, iter_batches
 
 OPERA = '[Event "opera"]\n[Result "1-0"]\n\n1. e4 e5 2. Nf3 d6 3. d4 Bg4 4. dxe5 Bxf3 5. Qxf3 dxe5 6. Bc4 Nf6 7. Qb3 Qe7 8. Nc3 c6 9. Bg5 b5 10. Nxb5 cxb5 11. Bxb5+ Nbd7 12. O-O-O Rd8 13. Rxd7 Rxd7 14. Rd1 Qe6 15. Bxd7+ Nxd7 16. Qb8+ Nxb8 17. Rd8# 1-0\n'
 FOOLS = '[Event "fools"]\n[Result "0-1"]\n\n1. f3 e5 2. g4 Qh4# 0-1\n'
@@ -134,3 +134,61 @@ def test_iter_batches_shuffle_depends_on_seed(tmp_path):
   other = np.concatenate([b[1] for b in iter_batches(tmp_path, batch_size=8, seed=2)])
   assert np.array_equal(first, again)
   assert not np.array_equal(first, other)
+
+
+def headered(event, white=None, black=None, control=None, result='1-0'):
+  tags = [f'[Event "{event}"]', f'[Result "{result}"]']
+  if white is not None: tags.append(f'[WhiteElo "{white}"]')
+  if black is not None: tags.append(f'[BlackElo "{black}"]')
+  if control is not None: tags.append(f'[TimeControl "{control}"]')
+  return '\n'.join(tags) + f'\n\n1. e4 e5 {result}\n'
+
+def test_split_is_by_whole_games_and_leaves_no_game_on_both_sides(tmp_path):
+  texts = [OPERA, FOOLS, DRAW, OPERA, FOOLS, DRAW, OPERA, FOOLS]
+  lengths = [33, 4, 2, 33, 4, 2, 33, 4]
+  result = build_split_dataset(iter_games('\n'.join(texts)), tmp_path, val_fraction=0.25, shard_size=16)
+  assert result['val']['num_games'] == 2 and result['train']['num_games'] == 6
+  assert result['val']['num_positions'] == lengths[3] + lengths[7]
+  assert result['train']['num_positions'] == sum(lengths) - lengths[3] - lengths[7]
+  assert len(ShardDataset(tmp_path / 'val')) + len(ShardDataset(tmp_path / 'train')) == sum(lengths)
+
+def test_unknown_result_games_do_not_shift_the_split(tmp_path):
+  texts = [OPERA, FOOLS, UNKNOWN, DRAW, OPERA, UNKNOWN, FOOLS, DRAW, OPERA, FOOLS]
+  result = build_split_dataset(iter_games('\n'.join(texts)), tmp_path, val_fraction=0.25, shard_size=16)
+  assert result['train']['games_skipped_unknown_result'] == 2
+  assert result['val']['num_games'] == 2 and result['train']['num_games'] == 6
+
+def test_split_is_deterministic(tmp_path):
+  texts = '\n'.join([OPERA, FOOLS, DRAW] * 4)
+  build_split_dataset(iter_games(texts), tmp_path / 'a', val_fraction=0.25, shard_size=16, seed=3)
+  build_split_dataset(iter_games(texts), tmp_path / 'b', val_fraction=0.25, shard_size=16, seed=3)
+  for name in ('train', 'val'):
+    assert np.array_equal(load_all(tmp_path / 'a' / name)[1], load_all(tmp_path / 'b' / name)[1])
+
+def test_split_max_games_counts_accepted_games(tmp_path):
+  result = build_split_dataset(iter_games('\n'.join([FOOLS] * 10)), tmp_path, val_fraction=0.25, shard_size=16, max_games=4)
+  assert result['train']['num_games'] + result['val']['num_games'] == 4
+
+def test_header_helpers():
+  game = next(iter_games(headered('a', 1800, 2100, '180+2')))
+  assert elo_of(game) == 1800 and estimated_seconds(game) == 260
+  assert elo_of(next(iter_games(headered('b', 1800)))) is None
+  assert elo_of(next(iter_games(headered('c', '?', 2000)))) is None
+  assert estimated_seconds(next(iter_games(headered('d', control='-')))) is None
+  assert estimated_seconds(next(iter_games(headered('e', control='600')))) == 600
+
+def test_filter_games_by_rating_and_time_control():
+  games = list(iter_games('\n'.join([
+    headered('bullet', 2000, 2000, '60+0'),
+    headered('lowrated', 1500, 2200, '300+0'),
+    headered('good', 1900, 2100, '300+0'),
+    headered('norating', control='300+0'),
+    headered('badrating', '?', 2000, '300+0'),
+    headered('correspondence', 2000, 2000, '-'),
+    headered('increment', 1950, 1950, '180+2'),
+  ])))
+  kept = lambda **kw: [g.headers['Event'] for g in filter_games(games, **kw)]
+  assert kept(min_elo=1800) == ['bullet', 'good', 'correspondence', 'increment']
+  assert kept(min_seconds=180) == ['lowrated', 'good', 'norating', 'badrating', 'increment']
+  assert kept(min_elo=1800, min_seconds=180) == ['good', 'increment']
+  assert kept() == [g.headers['Event'] for g in games]

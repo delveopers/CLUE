@@ -3,3 +3,6 @@ h5py
 numpy
 torch
 pygame
+pytest
+zstandard
+regex

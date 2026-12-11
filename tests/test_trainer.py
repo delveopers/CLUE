@@ -1,6 +1,8 @@
 import json
+import logging
 import math
 import random
+import re
 import sys
 import pytest
 
@@ -160,3 +162,70 @@ def test_build_shards_command_line(tmp_path, monkeypatch, capsys):
   printed = capsys.readouterr().out
   assert 'train: 7 games, 28 positions' in printed and 'val: 2 games, 8 positions' in printed
   assert 'skipped for unknown result: 1' in printed
+
+def step_lines(caplog):
+  return [r.getMessage() for r in caplog.records if ' step ' in r.getMessage()]
+
+def test_training_reports_step_progress_with_throughput_and_eta(shards, tmp_path, caplog):
+  with caplog.at_level(logging.INFO, logger='trainer.train'):
+    train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path), epochs=1, log_every=20, **SMALL))
+  lines = step_lines(caplog)
+  assert len(lines) >= 2
+  assert 'positions/s' in lines[0] and 'left in this epoch' in lines[0] and 'step 20/' in lines[0]
+
+def test_step_progress_can_be_turned_off(shards, tmp_path, caplog):
+  with caplog.at_level(logging.INFO, logger='trainer.train'):
+    train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path), epochs=1, log_every=0, **SMALL))
+  assert step_lines(caplog) == []
+
+def test_first_progress_line_arrives_early_even_with_a_large_interval(shards, tmp_path, caplog):
+  with caplog.at_level(logging.INFO, logger='trainer.train'):
+    train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path), epochs=1, log_every=10000, **SMALL))
+  lines = step_lines(caplog)
+  step, steps = map(int, re.search(r'step (\d+)/(\d+)', lines[0]).groups())
+  assert len(lines) == 1 and step == min(100, steps)
+
+def test_log_every_is_a_command_line_option(shards, tmp_path, monkeypatch, caplog):
+  argv = ['train', '--data', str(shards), '--out', str(tmp_path), '--epochs', '1', '--channels', '16', '--blocks', '2', '--batch-size', '64', '--device', 'cpu', '--log-every', '25']
+  monkeypatch.setattr(sys, 'argv', argv)
+  with caplog.at_level(logging.INFO, logger='trainer.train'):
+    train_main()
+  assert any('step 25/' in line for line in step_lines(caplog))
+
+def test_steps_per_epoch_caps_each_epoch(shards, tmp_path):
+  history = train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path), epochs=2, steps_per_epoch=20, **SMALL))
+  assert [r['train']['samples'] for r in history] == [20 * 64, 20 * 64]
+
+def test_a_cap_larger_than_the_data_changes_nothing(shards, tmp_path):
+  capped = train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path / 'a'), epochs=1, steps_per_epoch=10 ** 6, **SMALL))
+  plain = train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path / 'b'), epochs=1, **SMALL))
+  assert capped[0]['train']['samples'] == plain[0]['train']['samples']
+  assert capped[0]['train']['loss'] == pytest.approx(plain[0]['train']['loss'], rel=1e-5)
+
+def test_capped_epochs_cover_different_data_each_epoch_and_still_learn(shards, tmp_path):
+  history = train(TrainConfig(train_dir=str(shards / 'train'), val_dir=str(shards / 'val'), out_dir=str(tmp_path), epochs=6, steps_per_epoch=25, **SMALL))
+  assert history[-1]['val']['top1'] > history[0]['val']['top1']
+
+def test_amp_flag_on_cpu_falls_back_to_full_precision_with_a_warning(shards, tmp_path, caplog):
+  with caplog.at_level(logging.WARNING, logger='trainer.train'):
+    amp = train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path / 'a'), epochs=1, amp=True, **SMALL))
+  plain = train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path / 'b'), epochs=1, **SMALL))
+  assert 'needs a CUDA GPU' in caplog.text
+  assert amp[0]['train']['loss'] == pytest.approx(plain[0]['train']['loss'], rel=1e-5)
+
+def test_new_options_are_command_line_flags(shards, tmp_path, monkeypatch):
+  argv = ['train', '--data', str(shards), '--out', str(tmp_path), '--epochs', '2', '--channels', '16', '--blocks', '2', '--batch-size', '64', '--device', 'cpu', '--steps-per-epoch', '10', '--amp']
+  monkeypatch.setattr(sys, 'argv', argv)
+  train_main()
+  rows = [json.loads(line) for line in (tmp_path / 'metrics.jsonl').read_text().splitlines()]
+  assert [r['train']['samples'] for r in rows] == [640, 640]
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a CUDA GPU')
+def test_mixed_precision_trains_on_a_gpu(shards, tmp_path):
+  history = train(TrainConfig(train_dir=str(shards / 'train'), val_dir=str(shards / 'val'), out_dir=str(tmp_path), epochs=3, amp=True, **{**SMALL, 'device': 'cuda'}))
+  assert all(math.isfinite(r['train']['loss']) and math.isfinite(r['val']['loss']) for r in history)
+  assert history[-1]['train']['loss'] < history[0]['train']['loss']
+  state = torch.load(tmp_path / 'last.pt')
+  assert state['scaler'] and state['scaler']['scale'] > 0
+  resumed = train(TrainConfig(train_dir=str(shards / 'train'), out_dir=str(tmp_path / 'again'), epochs=4, amp=True, resume=str(tmp_path / 'last.pt'), **{**SMALL, 'device': 'cuda'}))
+  assert [r['epoch'] for r in resumed] == [4]

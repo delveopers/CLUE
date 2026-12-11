@@ -1,11 +1,11 @@
-import json
-import logging
-import random
+import json, logging, multiprocessing
+import random, re, shutil, zlib
 import numpy as np
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import OrderedDict
 from pathlib import Path
 from engine.chess import rules
-from engine.chess.pgn import replay
+from engine.chess.pgn import replay, load_pgn_file
 from engine.encoding.position_encoder import encode, NUM_PLANES
 from engine.encoding.move_encoder import move_to_index, ACTION_SPACE_SIZE
 
@@ -59,14 +59,17 @@ def _add_game(writer, game):
 def build_dataset(games, out_dir, shard_size=4096, shuffle_buffer=None, shuffle=True, seed=0, max_games=None):
   writer = ShardWriter(out_dir, shard_size, shuffle_buffer, shuffle, seed)
   games_used = games_skipped = 0
-  for game in games:
-    if max_games is not None and games_used >= max_games: break
-    if game.result is None:
-      games_skipped += 1
-      continue
-    _add_game(writer, game)
-    games_used += 1
-  return writer.close(games_used, games_skipped)
+  try:
+    for game in games:
+      if max_games is not None and games_used >= max_games: break
+      if game.result is None:
+        games_skipped += 1
+        continue
+      _add_game(writer, game)
+      games_used += 1
+  finally:
+    manifest = writer.close(games_used, games_skipped)
+  return manifest
 
 def _headers(item):
   return getattr(item, 'headers', item)
@@ -109,20 +112,113 @@ def build_split_dataset(games, out_dir, val_fraction=0.02, shard_size=4096, shuf
   writers = {name: ShardWriter(out_dir / name, shard_size, shuffle_buffer, True, seed) for name in ('train', 'val')}
   counts, positions, skipped = {'train': 0, 'val': 0}, {'train': 0, 'val': 0}, 0
 
-  for game in games:
-    used = counts['train'] + counts['val']
-    if max_games is not None and used >= max_games: break
-    if game.result is None:
-      skipped += 1
-      continue
-    name = 'val' if used % period == period - 1 else 'train'
-    _add_game(writers[name], game)
-    counts[name] += 1
-    positions[name] += len(game.moves)
-    if (used + 1) % log_every == 0:
-      logger.info('%d games (%d train / %d val positions)', used + 1, positions['train'], positions['val'])
+  try:
+    for game in games:
+      used = counts['train'] + counts['val']
+      if max_games is not None and used >= max_games: break
+      if game.result is None:
+        skipped += 1
+        continue
 
-  return {name: writers[name].close(counts[name], skipped if name == 'train' else 0) for name in writers}
+      name = 'val' if used % period == period - 1 else 'train'
+      _add_game(writers[name], game)
+      counts[name] += 1
+      positions[name] += len(game.moves)
+
+      if (used + 1) % log_every == 0:
+        logger.info('%d games (%d train / %d val positions)', used + 1, positions['train'], positions['val'])
+
+  finally:
+    manifests = {name: writers[name].close(counts[name], skipped if name == 'train' else 0) for name in writers}
+    logger.info('finalised %d train / %d val positions', manifests['train']['num_positions'], manifests['val']['num_positions'])
+
+  return manifests
+
+def rebuild_manifest(directory):
+  directory = Path(directory)
+  shards = []
+
+  for path in sorted(directory.glob('shard_*.npz')):
+    with np.load(path) as archive:
+      shards.append({'file': path.name, 'count': int(len(archive['policy']))})
+
+  if not shards:
+    raise FileNotFoundError(f'no shard files in {directory}')
+
+  manifest = {'num_planes': NUM_PLANES, 'action_space_size': ACTION_SPACE_SIZE, 'shard_size': max(s['count'] for s in shards), 'num_positions': sum(s['count'] for s in shards), 'num_games': None, 'games_skipped_unknown_result': None, 'recovered': True, 'shards': shards}
+  (directory / MANIFEST).write_text(json.dumps(manifest, indent=2))
+  return manifest
+
+PART_DONE = 'DONE'
+PART_DEFAULTS = {'val_fraction': 0.02, 'shard_size': 4096, 'seed': 0, 'max_games': None, 'min_elo': None, 'min_seconds': None, 'sample_fraction': None, 'min_plies': None, 'only_checkmates': False}
+
+def part_name(path):
+  return re.sub(r'[^A-Za-z0-9_.-]', '_', Path(path).name)
+
+def build_part(path, part_dir, signature=None, **options):
+  part_dir = Path(part_dir)
+  shutil.rmtree(part_dir, ignore_errors=True)
+
+  o = {**PART_DEFAULTS, **options}
+  header_filter = make_header_filter(o['min_elo'], o['min_seconds'], o['sample_fraction'], o['seed'])
+  games = filter_games(load_pgn_file(path, header_filter=header_filter), min_plies=o['min_plies'], only_checkmates=o['only_checkmates'])
+  manifests = build_split_dataset(games, part_dir, o['val_fraction'], o['shard_size'], None, o['seed'], o['max_games'], log_every=10 ** 9)
+
+  (part_dir / PART_DONE).write_text(json.dumps(signature or {}, sort_keys=True))
+  return {name: {'num_games': m['num_games'], 'num_positions': m['num_positions']} for name, m in manifests.items()}
+
+def merge_parts(out_dir, names):
+  out_dir, merged = Path(out_dir), {}
+  for split in ('train', 'val'):
+    shards, games, skipped = [], 0, 0
+
+    for name in names:
+      manifest = json.loads((out_dir / '_parts' / name / split / MANIFEST).read_text())
+      shards += [{'file': f'../_parts/{name}/{split}/{s["file"]}', 'count': s['count']} for s in manifest['shards']]
+      games += manifest['num_games'] or 0
+      skipped += manifest['games_skipped_unknown_result'] or 0
+
+    (out_dir / split).mkdir(parents=True, exist_ok=True)
+    merged[split] = {'num_planes': NUM_PLANES, 'action_space_size': ACTION_SPACE_SIZE, 'shard_size': max((s['count'] for s in shards), default=0), 'num_positions': sum(s['count'] for s in shards), 'num_games': games, 'games_skipped_unknown_result': skipped, 'parts': list(names), 'shards': shards}
+    (out_dir / split / MANIFEST).write_text(json.dumps(merged[split], indent=2))
+  return merged
+
+def build_parts(paths, out_dir, workers=1, progress=print, **options):
+  unknown = set(options) - set(PART_DEFAULTS)
+  if unknown:
+    raise ValueError(f'unknown options: {sorted(unknown)}')
+
+  options = {**PART_DEFAULTS, **options}
+  signature = json.dumps(options, sort_keys=True)
+  out_dir, names = Path(out_dir), [part_name(p) for p in paths]
+
+  if len(set(names)) != len(names):
+    raise ValueError('input files must have distinct names')
+
+  def status(name):
+    marker = out_dir / '_parts' / name / PART_DONE
+    return 'missing' if not marker.exists() else ('current' if marker.read_text() == signature else 'stale')
+
+  todo = [(p, n) for p, n in zip(paths, names) if status(n) != 'current']
+  progress(f'{len(names) - len(todo)} of {len(names)} files already finished, building {len(todo)} with {workers} worker(s)')
+
+  failed = []
+  with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context('spawn')) as pool:
+    futures = {pool.submit(build_part, p, out_dir / '_parts' / n, json.loads(signature), **{**options, 'seed': options['seed'] + zlib.crc32(n.encode()) % 1000003}): n for p, n in todo}
+    for count, future in enumerate(as_completed(futures), start=1):
+      try:
+        stats = future.result()
+        progress(f'[{count}/{len(todo)}] {futures[future]}: {sum(s["num_games"] for s in stats.values()):,} games, {sum(s["num_positions"] for s in stats.values()):,} positions')
+      except Exception as error:
+        failed.append(futures[future])
+        progress(f'FAILED {futures[future]}: {type(error).__name__}: {error}')
+
+  on_disk = sorted(d.name for d in (out_dir / '_parts').iterdir() if d.is_dir()) if (out_dir / '_parts').exists() else []
+  current = [n for n in on_disk if status(n) == 'current']
+  stale = [n for n in on_disk if status(n) == 'stale']
+  if stale:
+    progress(f'ignoring {len(stale)} finished file(s) built with different options: {", ".join(stale)}')
+  return (merge_parts(out_dir, current) if current else None), failed
 
 class ShardDataset:
   def __init__(self, directory, cache_size=2):

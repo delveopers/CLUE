@@ -4,10 +4,12 @@ __pycache__/
 *$py.class
 
 shards/
+shards_smoke/
 runs/
 
 *.pgn
 *.zst
+*.zip
 
 # C extensions
 *.so

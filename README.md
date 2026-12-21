@@ -7,7 +7,7 @@ The engine has two brains. The classic one is Minimax with alpha-beta pruning an
 ## How to use:
 1. Clone this repository:
 	```shell
-	git clone https://github.com/<username>/clue
+	git clone https://github.com/delveopers/CLUE/
 	cd clue
 	```
 
